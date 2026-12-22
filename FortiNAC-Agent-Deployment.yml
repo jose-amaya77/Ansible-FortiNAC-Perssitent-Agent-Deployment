@@ -1,0 +1,285 @@
+- name: Install FortiNAC Persistent Agent
+  hosts: all
+  become: yes
+
+  handlers:
+    - name: restart bndaemon
+      systemd:
+        name: bndaemon.service
+        state: restarted
+
+  tasks:
+    - name: Check whether FortiNAC service script exists
+      stat:
+        path: /etc/init.d/bndaemon
+      register: bndaemon_init
+
+    - name: Check whether FortiNAC binary exists
+      stat:
+        path: /opt/com.bradfordnetworks/PersistentAgent/bndaemon
+      register: bndaemon_bin
+
+    - name: Set install state based on service or binary presence
+      set_fact:
+        fortinac_already_installed: "{{ bndaemon_init.stat.exists or bndaemon_bin.stat.exists }}"
+
+    - name: Determine system type
+      set_fact:
+        pc_system_type: >-
+          {% if ansible_facts.chassis_type is defined and
+                (ansible_facts.chassis_type | string in ['8', '9', '10', '11', '12', '14', '18', '21']) %}
+          laptop
+          {% else %}
+          desktop
+          {% endif %}
+
+    - name: Install and configure FortiNAC if not already installed
+      block:
+        - name: Install FortiNAC dependencies
+          apt:
+            name:
+              - ca-certificates
+              - libgl1
+              - libglx0
+              - libopengl0
+              - libegl1
+              - libharfbuzz0b
+              - libxkbcommon-x11-0
+              - libxcb-icccm4
+              - libxcb-image0
+              - libxcb-keysyms1
+              - libxcb-render-util0
+              - libxcb-shape0
+              - libsm6
+              - libfontconfig1
+            state: present
+            update_cache: yes
+
+        - name: Download FortiNAC persistent agent package
+          get_url:
+            url: http://137.203.128.48/ubuntu/fortinac/fortinac-persistent-agent_7.6.3.0039-1.amd64.deb
+            dest: /tmp/fortinac-persistent-agent.deb
+            mode: '0644'
+
+        - name: Install FortiNAC persistent agent
+          apt:
+            deb: /tmp/fortinac-persistent-agent.deb
+
+        - name: Remove downloaded FortiNAC package
+          file:
+            path: /tmp/fortinac-persistent-agent.deb
+            state: absent
+
+        - name: Verify PersistentAgent.conf exists
+          stat:
+            path: /etc/xdg/com.bradfordnetworks/PersistentAgent.conf
+          register: conf_file
+
+        - name: Fail if PersistentAgent.conf was not created
+          fail:
+            msg: "PersistentAgent.conf not found after install. Package may not have installed correctly."
+          when: not conf_file.stat.exists
+
+        - name: Clear PersistentAgent.conf
+          command:
+            argv:
+              - truncate
+              - -s
+              - "0"
+              - /etc/xdg/com.bradfordnetworks/PersistentAgent.conf
+          changed_when: false
+
+        - name: Write required PersistentAgent.conf configuration
+          copy:
+            dest: /etc/xdg/com.bradfordnetworks/PersistentAgent.conf
+            owner: root
+            group: root
+            mode: '0644'
+            content: |
+              [General]
+              ClientState=1
+              LoginDialogDisabled=true
+              ServerIP=fortinac.merl.com
+              ShowIcon=0
+              allowedCiphers=TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256:TLS_CHACHA20_POLY1305_SHA256
+              allowedServers=fortinac.merl.com
+              caFile=/etc/ssl/certs/ca-certificates.crt
+              caTrustDepth=4
+              disconnectedMsg=Your network access may be restricted.  Persistent Agent is disconnected from Network Sentry.
+              discoveryEnabled=true
+              homeServer=fortinac.merl.com
+              lastConnectedServer=fortinac.merl.com:4568
+              macPollInterval=5
+              maxConnectInterval=960
+              restrictRoaming=true
+              scanNow=false
+              scanNowMsg=null
+              selfSignedAllowed=true
+              showDisconnectedIcon=false
+              showDisconnectedMsg=true
+              showScanNowIcon=false
+              showScanNowLnw=false
+              showScanNowMsg=false
+          notify: restart bndaemon
+
+        - name: Restart bndaemon now
+          systemd:
+            name: bndaemon.service
+            state: restarted
+
+      when: not fortinac_already_installed
+
+    # Firewall enforcement runs whether FortiNAC was newly installed or already present.
+    - name: Check if UFW is installed
+      command: which ufw
+      register: ufw_check
+      changed_when: false
+      failed_when: false
+
+    - name: Check UFW status
+      command: ufw status verbose
+      register: ufw_status
+      changed_when: false
+      failed_when: false
+      when: ufw_check.rc == 0
+
+    - name: Allow inbound TCP 4568 through UFW
+      community.general.ufw:
+        rule: allow
+        port: '4568'
+        proto: tcp
+      register: tcp_rule
+      when:
+        - ufw_check.rc == 0
+        - ufw_status.stdout is defined
+        - "'Status: active' in ufw_status.stdout"
+
+    - name: Allow inbound UDP 4568 through UFW
+      community.general.ufw:
+        rule: allow
+        port: '4568'
+        proto: udp
+      register: udp_rule
+      when:
+        - ufw_check.rc == 0
+        - ufw_status.stdout is defined
+        - "'Status: active' in ufw_status.stdout"
+
+    - name: Set TCP firewall status fact
+      set_fact:
+        tcp_firewall_status: "TCP 4568 firewall rule {{ 'was created.' if (tcp_rule.changed | default(false)) else 'already existed and is allowed inbound.' }}"
+      when:
+        - ufw_check.rc == 0
+        - ufw_status.stdout is defined
+        - "'Status: active' in ufw_status.stdout"
+
+    - name: Set UDP firewall status fact
+      set_fact:
+        udp_firewall_status: "UDP 4568 firewall rule {{ 'was created.' if (udp_rule.changed | default(false)) else 'already existed and is allowed inbound.' }}"
+      when:
+        - ufw_check.rc == 0
+        - ufw_status.stdout is defined
+        - "'Status: active' in ufw_status.stdout"
+
+    - name: Set firewall status fact
+      set_fact:
+        firewall_status: >-
+          {% if ufw_check.rc == 0 and ufw_status.stdout is defined and 'Status: active' in ufw_status.stdout %}
+          {{ tcp_firewall_status }} {{ udp_firewall_status }}
+          {% elif ufw_check.rc == 0 %}
+          UFW is installed but not active. Firewall rules were not modified.
+          {% else %}
+          UFW is not installed. Firewall rules were not modified.
+          {% endif %}
+
+    - name: Show TCP firewall result
+      debug:
+        msg: "{{ tcp_firewall_status }}"
+      when:
+        - tcp_firewall_status is defined
+
+    - name: Show UDP firewall result
+      debug:
+        msg: "{{ udp_firewall_status }}"
+      when:
+        - udp_firewall_status is defined
+
+    - name: Get installed FortiNAC version
+      command: dpkg-query -W -f=${Version} fortinac-agent
+      register: fortinac_version_cmd
+      changed_when: false
+      failed_when: false
+
+    - name: Set FortiNAC version fact
+      set_fact:
+        fortinac_version: "{{ fortinac_version_cmd.stdout if fortinac_version_cmd.rc == 0 else 'Unknown' }}"
+
+    - name: Check service status
+      command: systemctl status bndaemon.service --no-pager
+      register: service_status
+      changed_when: false
+      failed_when: false
+
+    - name: Set deployment status
+      set_fact:
+        deploy_status: >-
+          {% if fortinac_already_installed %}
+          SUCCESS already-installed
+          {% elif service_status.stdout is defined and 'active (running)' in service_status.stdout %}
+          SUCCESS installed
+          {% else %}
+          FAILED install-error
+          {% endif %}
+
+    - name: Verify FortiNAC deployment log exists
+      delegate_to: localhost
+      become: false
+      stat:
+        path: /etc/ansible/automation/fortinac/install.log
+      register: log_file
+
+    - name: Fail if deployment log file does not exist
+      delegate_to: localhost
+      become: false
+      fail:
+        msg: "Deployment log file /etc/ansible/automation/fortinac/install.log does not exist."
+      when: not log_file.stat.exists
+
+    - name: Write FortiNAC deployment log
+      delegate_to: localhost
+      become: false
+      lineinfile:
+        path: /etc/ansible/automation/fortinac/install.log
+        line: "{{ '%m/%d/%Y %I:%M:%S %p' | strftime(ansible_date_time.epoch) }} | {{ ansible_hostname }} | {{ deploy_status }} | version {{ fortinac_version }} | {{ ansible_distribution }} {{ ansible_distribution_version }} | firewall {{ firewall_status | trim }}"
+        insertafter: EOF
+      when: log_file.stat.exists
+
+    - name: Send FortiNAC notification email
+      community.general.mail:
+        host: smtp.outlook.com
+        port: 25
+        from: email@outlook.com
+        to:
+          - email@outlook.com
+        subject: >-
+          FortiNAC Agent {% if fortinac_already_installed %}already present on{% else %}installed on{% endif %}
+          Ubuntu {{ pc_system_type }} ({{ ansible_hostname }}), {{ ansible_date_time.month }}/{{ ansible_date_time.day }}/{{ ansible_date_time.year }}
+        body: |
+          FortiNAC Agent was {% if fortinac_already_installed %}already installed{% else %}installed successfully{% endif %} on {{ pc_system_type }} ({{ ansible_hostname }}).
+
+          FortiNAC Agent version: {{ fortinac_version }}
+
+          OS: {{ ansible_distribution }} {{ ansible_distribution_version }}
+
+          Firewall:
+          {{ firewall_status | trim }}
+
+          Service status:
+          {{ service_status.stdout }}
+      when: service_status.stdout is defined
+
+    - name: Show final result
+      debug:
+        msg: >-
+          FortiNAC Agent {% if fortinac_already_installed %}was already installed{% else %}was installed and configured{% endif %} on {{ ansible_hostname }}.
+          Firewall status: {{ firewall_status | trim }}
